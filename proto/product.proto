@@ -1,0 +1,32 @@
+syntax = "proto3";
+package product;
+
+service ProductService {
+  rpc Create (Product) returns (ProductResponse) {}
+  rpc Get (GetRequest) returns (Product) {}
+  rpc Update (Product) returns (ProductResponse) {}
+  rpc Delete (GetRequest) returns (ProductResponse) {}
+  rpc List (Empty) returns (ProductList) {}
+}
+
+message Empty {}
+message Product {
+  string id = 1;
+  string name = 2;
+  string description = 3;
+  double price = 4;
+}
+
+message GetRequest {
+  string id = 1;
+}
+
+message ProductResponse {
+  bool success = 1;
+  string message = 2;
+  Product product = 3;
+}
+
+message ProductList {
+  repeated Product products = 1;
+}

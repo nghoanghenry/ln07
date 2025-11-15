@@ -1,0 +1,20 @@
+# Dependencies
+/node_modules
+/npm-debug.log
+.yarn-integrity
+
+# Logs and temporary files
+*.log
+npm-debug.log*
+
+# OS generated files
+.DS_Store
+Thumbs.db
+
+# Environment variables
+.env
+.env.local
+
+# Build artifacts (if any)
+/dist
+/build

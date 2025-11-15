@@ -1,0 +1,22 @@
+{
+  "name": "nodejs-messaging-grpc-demo",
+  "version": "1.0.0",
+  "private": true,
+  "scripts": {
+    "start:product": "node product-service/index.js",
+    "start:product-client": "node product-client/index.js",
+    "start:email-worker": "node rabbitmq/worker_email.js",
+    "start:sms-worker": "node rabbitmq/worker_sms.js",
+    "publish-notif": "node rabbitmq/producer.js",
+    "produce-order": "node kafka/order-producer.js",
+    "start:payment": "node kafka/consumers/payment.js",
+    "start:inventory": "node kafka/consumers/inventory.js",
+    "start:notification": "node kafka/consumers/notification.js"
+  },
+  "dependencies": {
+    "@grpc/grpc-js": "^1.8.18",
+    "@grpc/proto-loader": "^0.7.6",
+    "amqplib": "^0.10.3",
+    "kafkajs": "^2.2.4"
+  }
+}

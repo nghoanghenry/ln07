@@ -1,0 +1,503 @@
+// Repository: nodejs-messaging-grpc-demo
+// Structure shown below. Each section starts with a comment header indicating the filename and path.
+
+///////////////////////////////////////////////////////////////////////////////
+// README.md
+///////////////////////////////////////////////////////////////////////////////
+
+// README.md
+// Usage: follow the commands in the final chat message to run services.
+
+///////////////////////////////////////////////////////////////////////////////
+// docker-compose.yml
+///////////////////////////////////////////////////////////////////////////////
+
+# docker-compose.yml
+version: '3.8'
+services:
+  rabbitmq:
+    image: rabbitmq:3.11-management
+    hostname: rabbitmq
+    ports:
+      - '5672:5672'
+      - '15672:15672'
+    environment:
+      RABBITMQ_DEFAULT_USER: guest
+      RABBITMQ_DEFAULT_PASS: guest
+
+  zookeeper:
+    image: confluentinc/cp-zookeeper:7.4.0
+    environment:
+      ZOOKEEPER_CLIENT_PORT: 2181
+      ZOOKEEPER_TICK_TIME: 2000
+    ports:
+      - '2181:2181'
+
+  kafka:
+    image: confluentinc/cp-kafka:7.4.0
+    depends_on:
+      - zookeeper
+    ports:
+      - '9092:9092'
+    environment:
+      KAFKA_BROKER_ID: 1
+      KAFKA_ZOOKEEPER_CONNECT: 'zookeeper:2181'
+      KAFKA_LISTENERS: 'PLAINTEXT://0.0.0.0:9092'
+      KAFKA_ADVERTISED_LISTENERS: 'PLAINTEXT://localhost:9092'
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+
+
+///////////////////////////////////////////////////////////////////////////////
+// proto/product.proto
+///////////////////////////////////////////////////////////////////////////////
+
+// proto/product.proto
+syntax = "proto3";
+package product;
+
+service ProductService {
+  rpc Create (Product) returns (ProductResponse) {}
+  rpc Get (GetRequest) returns (Product) {}
+  rpc Update (Product) returns (ProductResponse) {}
+  rpc Delete (GetRequest) returns (ProductResponse) {}
+  rpc List (Empty) returns (ProductList) {}
+}
+
+message Empty {}
+message Product {
+  string id = 1;
+  string name = 2;
+  string description = 3;
+  double price = 4;
+}
+
+message GetRequest {
+  string id = 1;
+}
+
+message ProductResponse {
+  bool success = 1;
+  string message = 2;
+  Product product = 3;
+}
+
+message ProductList {
+  repeated Product products = 1;
+}
+
+///////////////////////////////////////////////////////////////////////////////
+// product-service/index.js
+///////////////////////////////////////////////////////////////////////////////
+
+// product-service/index.js
+// Minimal gRPC ProductService using in-memory store
+
+const path = require('path');
+const grpc = require('@grpc/grpc-js');
+const protoLoader = require('@grpc/proto-loader');
+const PROTO_PATH = path.join(__dirname, '..', 'proto', 'product.proto');
+
+const packageDefinition = protoLoader.loadSync(PROTO_PATH, {
+  keepCase: true,
+  longs: String,
+  enums: String,
+  defaults: true,
+  oneofs: true
+});
+const protoDescriptor = grpc.loadPackageDefinition(packageDefinition).product;
+
+const products = new Map();
+let idCounter = 1;
+
+function Create(call, callback) {
+  const p = call.request;
+  const id = String(idCounter++);
+  const product = { id, name: p.name, description: p.description, price: p.price };
+  products.set(id, product);
+  callback(null, { success: true, message: 'Created', product });
+}
+
+function Get(call, callback) {
+  const id = call.request.id;
+  const product = products.get(id) || {};
+  callback(null, product);
+}
+
+function Update(call, callback) {
+  const p = call.request;
+  if (!products.has(p.id)) return callback(null, { success: false, message: 'Not found' });
+  products.set(p.id, { id: p.id, name: p.name, description: p.description, price: p.price });
+  callback(null, { success: true, message: 'Updated', product: p });
+}
+
+function Delete(call, callback) {
+  const id = call.request.id;
+  const ok = products.delete(id);
+  callback(null, { success: ok, message: ok ? 'Deleted' : 'Not found' });
+}
+
+function List(call, callback) {
+  callback(null, { products: Array.from(products.values()) });
+}
+
+function getServer() {
+  const server = new grpc.Server();
+  server.addService(protoDescriptor.ProductService.service, { Create, Get, Update, Delete, List });
+  return server;
+}
+
+if (require.main === module) {
+  const server = getServer();
+  const bindAddr = '0.0.0.0:50051';
+  server.bindAsync(bindAddr, grpc.ServerCredentials.createInsecure(), () => {
+    console.log('gRPC ProductService listening on', bindAddr);
+    server.start();
+  });
+}
+
+module.exports = { getServer };
+
+///////////////////////////////////////////////////////////////////////////////
+// product-client/index.js
+///////////////////////////////////////////////////////////////////////////////
+
+// product-client/index.js
+// Simple CLI client to test CRUD operations
+
+const grpc = require('@grpc/grpc-js');
+const protoLoader = require('@grpc/proto-loader');
+const path = require('path');
+const PROTO_PATH = path.join(__dirname, '..', 'proto', 'product.proto');
+
+const packageDefinition = protoLoader.loadSync(PROTO_PATH, { keepCase: true });
+const ProductProto = grpc.loadPackageDefinition(packageDefinition).product;
+
+const client = new ProductProto.ProductService('localhost:50051', grpc.credentials.createInsecure());
+
+function run() {
+  client.Create({ name: 'Widget', description: 'A useful widget', price: 9.99 }, (err, res) => {
+    if (err) return console.error(err);
+    console.log('Created', res.product);
+
+    client.List({}, (err, list) => {
+      console.log('List ->', list.products);
+
+      const id = res.product.id;
+      client.Get({ id }, (err, prod) => {
+        console.log('Get ->', prod);
+
+        client.Update({ id, name: 'Widget v2', description: 'Updated', price: 12.5 }, (err, upd) => {
+          console.log('Update ->', upd.message);
+
+          client.Delete({ id }, (err, d) => {
+            console.log('Delete ->', d.message);
+          });
+        });
+      });
+    });
+  });
+}
+
+if (require.main === module) run();
+
+///////////////////////////////////////////////////////////////////////////////
+// rabbitmq/producer.js
+///////////////////////////////////////////////////////////////////////////////
+
+// rabbitmq/producer.js
+// Sends notification messages to RabbitMQ exchange. Messages include type: 'email' or 'sms'.
+
+const amqp = require('amqplib');
+
+const RABBIT = process.env.RABBITMQ_URL || 'amqp://localhost';
+
+async function publishNotification(payload) {
+  const conn = await amqp.connect(RABBIT);
+  const ch = await conn.createChannel();
+
+  // exchange and queues setup for main and retry
+  const exchange = 'notifications.ex';
+  await ch.assertExchange(exchange, 'direct', { durable: true });
+
+  // main queue
+  await ch.assertQueue('notifications.main', { durable: true });
+  await ch.bindQueue('notifications.main', exchange, 'notifications');
+
+  // retry queue with TTL and dead-letter back to main
+  await ch.assertQueue('notifications.retry', {
+    durable: true,
+    arguments: {
+      'x-dead-letter-exchange': exchange,
+      'x-dead-letter-routing-key': 'notifications',
+      'x-message-ttl': 5000
+    }
+  });
+  await ch.bindQueue('notifications.retry', exchange, 'notifications.retry');
+
+  const content = Buffer.from(JSON.stringify(payload));
+  ch.publish(exchange, 'notifications', content, { persistent: true });
+  console.log('Published', payload);
+  await ch.close();
+  await conn.close();
+}
+
+if (require.main === module) {
+  // example: node producer.js '{"type":"email","to":"user@example.com","subject":"Hi","body":"Hello"}'
+  const arg = process.argv[2];
+  const payload = arg ? JSON.parse(arg) : { type: 'email', to: 'hi@example.com', subject: 'Hello', body: 'Welcome' };
+  publishNotification(payload).catch(console.error);
+}
+
+module.exports = { publishNotification };
+
+///////////////////////////////////////////////////////////////////////////////
+// rabbitmq/worker_email.js
+///////////////////////////////////////////////////////////////////////////////
+
+// rabbitmq/worker_email.js
+// Worker for processing email notifications with retry mechanism using retry queue
+
+const amqp = require('amqplib');
+const RABBIT = process.env.RABBITMQ_URL || 'amqp://localhost';
+
+async function startWorker() {
+  const conn = await amqp.connect(RABBIT);
+  const ch = await conn.createChannel();
+  const exchange = 'notifications.ex';
+  await ch.assertExchange(exchange, 'direct', { durable: true });
+  await ch.assertQueue('notifications.main', { durable: true });
+  await ch.bindQueue('notifications.main', exchange, 'notifications');
+
+  console.log('Email worker waiting for messages...');
+  ch.consume('notifications.main', async (msg) => {
+    if (!msg) return;
+    try {
+      const payload = JSON.parse(msg.content.toString());
+      if (payload.type !== 'email') return ch.ack(msg);
+
+      // simulate processing
+      console.log('Email worker processing', payload);
+      // simulate flaky failure randomly
+      if (Math.random() < 0.3) throw new Error('Simulated send email failure');
+
+      // success
+      console.log('Email sent to', payload.to);
+      ch.ack(msg);
+    } catch (err) {
+      console.error('Email worker error:', err.message);
+      // read attempts header
+      const headers = msg.properties.headers || {};
+      const attempts = (headers.attempts || 0) + 1;
+      if (attempts >= 3) {
+        console.error('Max attempts reached for', msg.content.toString());
+        ch.ack(msg); // drop or store to dead-letter store
+      } else {
+        // publish to retry queue (exchange route notifications.retry) with attempts header
+        ch.publish(exchange, 'notifications.retry', msg.content, { headers: { attempts } });
+        ch.ack(msg);
+        console.log('Requeued to retry queue, attempts=', attempts);
+      }
+    }
+  }, { noAck: false });
+}
+
+if (require.main === module) startWorker().catch(console.error);
+
+///////////////////////////////////////////////////////////////////////////////
+// rabbitmq/worker_sms.js
+///////////////////////////////////////////////////////////////////////////////
+
+// rabbitmq/worker_sms.js
+// Worker for processing SMS notifications
+
+const amqp2 = require('amqplib');
+const RABBIT2 = process.env.RABBITMQ_URL || 'amqp://localhost';
+
+async function startWorker() {
+  const conn = await amqp2.connect(RABBIT2);
+  const ch = await conn.createChannel();
+  const exchange = 'notifications.ex';
+  await ch.assertExchange(exchange, 'direct', { durable: true });
+  await ch.assertQueue('notifications.main', { durable: true });
+  await ch.bindQueue('notifications.main', exchange, 'notifications');
+
+  console.log('SMS worker waiting for messages...');
+  ch.consume('notifications.main', async (msg) => {
+    if (!msg) return;
+    try {
+      const payload = JSON.parse(msg.content.toString());
+      if (payload.type !== 'sms') return ch.ack(msg);
+
+      console.log('SMS worker processing', payload);
+      if (Math.random() < 0.2) throw new Error('Simulated sms failure');
+
+      console.log('SMS sent to', payload.to);
+      ch.ack(msg);
+    } catch (err) {
+      console.error('SMS worker error:', err.message);
+      const headers = msg.properties.headers || {};
+      const attempts = (headers.attempts || 0) + 1;
+      if (attempts >= 3) {
+        console.error('Max attempts reached for SMS', msg.content.toString());
+        ch.ack(msg);
+      } else {
+        ch.publish(exchange, 'notifications.retry', msg.content, { headers: { attempts } });
+        ch.ack(msg);
+        console.log('SMS Requeued to retry queue, attempts=', attempts);
+      }
+    }
+  }, { noAck: false });
+}
+
+if (require.main === module) startWorker().catch(console.error);
+
+///////////////////////////////////////////////////////////////////////////////
+// kafka/order-producer.js
+///////////////////////////////////////////////////////////////////////////////
+
+// kafka/order-producer.js
+// Produces order events
+
+const { Kafka } = require('kafkajs');
+const kafka = new Kafka({ clientId: 'order-service', brokers: [process.env.KAFKA_BROKER || 'localhost:9092'] });
+const producer = kafka.producer();
+
+async function run() {
+  await producer.connect();
+  // ensure topic exists (kafkajs does not auto-create on some clusters) - simple approach: send and rely on auto-create
+  const order = { id: String(Date.now()), items: [{ sku: 'sku-1', qty: 1 }], total: 100 };
+  const event = { type: 'OrderCreated', order };
+  await producer.send({ topic: 'orders', messages: [{ value: JSON.stringify(event) }] });
+  console.log('Produced order', event);
+  await producer.disconnect();
+}
+
+if (require.main === module) run().catch(console.error);
+
+module.exports = { run };
+
+///////////////////////////////////////////////////////////////////////////////
+// kafka/consumers/payment.js
+///////////////////////////////////////////////////////////////////////////////
+
+// kafka/consumers/payment.js
+// Payment Service consumer listens to orders topic
+
+const { Kafka } = require('kafkajs');
+const kafka = new Kafka({ clientId: 'payment-service', brokers: [process.env.KAFKA_BROKER || 'localhost:9092'] });
+const consumer = kafka.consumer({ groupId: 'payment-group' });
+
+async function start() {
+  await consumer.connect();
+  await consumer.subscribe({ topic: 'orders', fromBeginning: false });
+  await consumer.run({
+    eachMessage: async ({ topic, partition, message }) => {
+      const event = JSON.parse(message.value.toString());
+      if (event.type === 'OrderCreated') {
+        console.log('[Payment] Processing payment for order', event.order.id);
+        // simulate payment success then produce PaymentProcessed event
+      }
+    }
+  });
+}
+
+if (require.main === module) start().catch(console.error);
+
+///////////////////////////////////////////////////////////////////////////////
+// kafka/consumers/inventory.js
+///////////////////////////////////////////////////////////////////////////////
+
+// kafka/consumers/inventory.js
+
+const { Kafka: Kafka2 } = require('kafkajs');
+const k2 = new Kafka2({ clientId: 'inventory-service', brokers: [process.env.KAFKA_BROKER || 'localhost:9092'] });
+const c2 = k2.consumer({ groupId: 'inventory-group' });
+
+async function start() {
+  await c2.connect();
+  await c2.subscribe({ topic: 'orders', fromBeginning: false });
+  await c2.run({ eachMessage: async ({ message }) => {
+    const event = JSON.parse(message.value.toString());
+    if (event.type === 'OrderCreated') {
+      console.log('[Inventory] Reserving items for order', event.order.id);
+    }
+  }});
+}
+
+if (require.main === module) start().catch(console.error);
+
+///////////////////////////////////////////////////////////////////////////////
+// kafka/consumers/notification.js
+///////////////////////////////////////////////////////////////////////////////
+
+// kafka/consumers/notification.js
+const { Kafka: Kafka3 } = require('kafkajs');
+const k3 = new Kafka3({ clientId: 'notification-service', brokers: [process.env.KAFKA_BROKER || 'localhost:9092'] });
+const c3 = k3.consumer({ groupId: 'notification-group' });
+
+async function start() {
+  await c3.connect();
+  await c3.subscribe({ topic: 'orders', fromBeginning: false });
+  await c3.run({ eachMessage: async ({ message }) => {
+    const event = JSON.parse(message.value.toString());
+    if (event.type === 'OrderCreated') {
+      console.log('[Notification] Send order confirmation for', event.order.id);
+    }
+  }});
+}
+
+if (require.main === module) start().catch(console.error);
+
+///////////////////////////////////////////////////////////////////////////////
+// hybrid/notes.md
+///////////////////////////////////////////////////////////////////////////////
+
+// HYBRID ARCHITECTURE NOTES (hybrid/notes.md)
+// Short explanation why choose gRPC for synchronous product CRUD and message brokers for async tasks:
+// - gRPC: low-latency, efficient, strict contract via protobuf — good for CRUD and internal RPC between services requiring immediate response (Product Service).
+// - RabbitMQ: flexible routing, reliable delivery, good for task queues and fanout for notification workers; supports TTL/dlx for retry patterns.
+// - Kafka: durable event log, partitioning, consumer groups — ideal for order event pipeline, replay and analytics.
+// Example: when an order is placed by a frontend -> call OrderService (could be gRPC) -> OrderService produces OrderCreated event to Kafka -> Payment/Inventory/Notification subscribe and react.
+
+///////////////////////////////////////////////////////////////////////////////
+// package.json (root - describes how to run a few scripts)
+///////////////////////////////////////////////////////////////////////////////
+
+{
+  "name": "nodejs-messaging-grpc-demo",
+  "version": "1.0.0",
+  "private": true,
+  "scripts": {
+    "start:product": "node product-service/index.js",
+    "start:product-client": "node product-client/index.js",
+    "start:email-worker": "node rabbitmq/worker_email.js",
+    "start:sms-worker": "node rabbitmq/worker_sms.js",
+    "publish-notif": "node rabbitmq/producer.js",
+    "produce-order": "node kafka/order-producer.js",
+    "start:payment": "node kafka/consumers/payment.js",
+    "start:inventory": "node kafka/consumers/inventory.js",
+    "start:notification": "node kafka/consumers/notification.js"
+  },
+  "dependencies": {
+    "@grpc/grpc-js": "^1.8.18",
+    "@grpc/proto-loader": "^0.7.6",
+    "amqplib": "^0.10.3",
+    "kafkajs": "^2.2.4"
+  }
+}
+
+///////////////////////////////////////////////////////////////////////////////
+// End of repository files
+///////////////////////////////////////////////////////////////////////////////
+
+// Notes: This single file contains the code and manifest for a demo repository. To run:
+// 1. Start docker-compose: docker-compose up -d
+// 2. Install dependencies: npm install
+// 3. Start gRPC Product Service: npm run start:product
+// 4. Run client: npm run start:product-client
+// 5. Start RabbitMQ workers: npm run start:email-worker & npm run start:sms-worker
+// 6. Publish notifications: npm run publish-notif -- '{"type":"email","to":"u@example.com","subject":"Hi","body":"Hello"}'
+// 7. Start Kafka consumers: npm run start:payment & npm run start:inventory & npm run start:notification
+// 8. Produce order: npm run produce-order
+
+// This repo is intentionally minimal to be runnable locally. For production, add logging, health checks, config, tests.
